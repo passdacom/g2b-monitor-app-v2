@@ -1,0 +1,284 @@
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from conftest import sign_in
+from sqlalchemy import select
+
+from app import worker
+from app.core.config import get_settings
+from app.db.models import BidNotice, CrawlJob, SuccessfulBid, SystemSetting
+from app.services import crawl_service, telegram_service
+from app.services.g2b_client import KST, G2BClient, ParticipationFetchError
+
+
+def response(items, count):
+    return httpx.Response(200, json={"response": {"body": {"items": items, "totalCount": count}}})
+
+
+def test_streams_and_encoded_key_and_backoff():
+    calls, delays = [], []
+
+    def handle(req):
+        calls.append(req)
+        assert b"ServiceKey=A%2BB%3D" in req.url.query
+        if len(calls) <= 3:
+            return httpx.Response(429)
+        return response([{"bidNtceNo": req.url.params["pageNo"]}], 2)
+
+    with G2BClient(
+        "A%2BB%3D", transport=httpx.MockTransport(handle), sleep=delays.append, page_size=1
+    ) as api:
+        pages = api.iter_bid_notices("202601010000", "202601012359", "5")
+        assert not calls
+        items, page, total_pages, total = next(pages)
+        assert (items[0]["bid_ntce_no"], page, total_pages, total) == ("1", 1, 2, 2)
+        assert delays == [5, 15, 30] and len(calls) == 4
+        assert list(pages)[0][0][0]["bid_ntce_no"] == "2"
+
+
+def test_results_stream_one_day_at_a_time():
+    windows = []
+
+    def handle(req):
+        assert req.url.path.endswith("ScsbidInfoService/getOpengResultListInfoServc")
+        params = req.url.params
+        windows.append((params["inqryBgnDt"], params["inqryEndDt"]))
+        return response(
+            [
+                {
+                    "bidNtceNo": "A",
+                    "opengDt": "2026-01-02 09:30:00",
+                    "opengCorpInfo": "회사^123^대표^10000000000^95.12",
+                }
+            ],
+            1,
+        )
+
+    with G2BClient(transport=httpx.MockTransport(handle)) as api:
+        pages = api.iter_successful_bids("202601011430", "202601020931")
+        item = next(pages)[0][0]
+        assert item["openg_tm"] == "09:30" and item["sucsfbid_amt"] == 10000000000
+        assert len(windows) == 1
+        list(pages)
+        assert windows == [("202601011430", "202601012359"), ("202601020000", "202601020931")]
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        [([{}], "2")],
+        [([], 1)],
+        [([{}], 2), ([{}], 3)],
+        [([{}, {}], 3), ([], 3)],
+        [([{}, {}], 1)],
+        [([{}], 2)],
+    ],
+)
+def test_bad_participation_pages_do_not_enter_cache(pages):
+    it = iter(pages)
+    with G2BClient(
+        participation_page_size=2, transport=httpx.MockTransport(lambda req: response(*next(it)))
+    ) as api:
+        with pytest.raises(ParticipationFetchError):
+            api.fetch_participation_new_api_only("A", "2026-01-01", "5", "09:00")
+        assert not api._cache
+
+
+def test_past_fallback_and_slim_cache():
+    calls = []
+
+    def handle(req):
+        params = req.url.params
+        calls.append(params)
+        if params["opengBgnDt"] == params["opengEndDt"]:
+            return response([], 0)
+        return response(
+            [
+                {
+                    "bidNtceNo": "A",
+                    "bidNtceOrd": "000",
+                    "bidprcCorpBizrno": "123",
+                    "opengRank": "2",
+                    "largeUnused": "X" * 1000,
+                }
+            ],
+            1,
+        )
+
+    with G2BClient(transport=httpx.MockTransport(handle)) as api:
+        items = api.fetch_participation_new_api_only("A", "2026-01-01", "5", "09:00", "000")
+        assert items[0]["rank"] == 2
+        assert len(calls) == 2
+        assert not any("largeUnused" in row for rows in api._cache.values() for row in rows)
+        assert api.fetch_participation_new_api_only("A", "2026-01-01", "5", "09:00", "000") == items
+        assert len(calls) == 2
+        for n in range(9):
+            api.fetch_participation_new_api_only("A", f"2026-01-{n + 2:02}", "5", "09:00", "000")
+        assert len(api._cache) == 8
+        api.clear_participation_cache()
+        assert not api._cache
+
+
+def test_today_guard_and_settled_day_page_limit():
+    params = []
+
+    def handle(req):
+        p = req.url.params
+        params.append(p)
+        return response([], 0) if p["opengBgnDt"] == p["opengEndDt"] else response([{}], 21000)
+
+    with G2BClient(transport=httpx.MockTransport(handle)) as api:
+        today = datetime.now(KST).date().isoformat()
+        assert api.fetch_participation_new_api_only("A", today, "5", "13:15") == []
+        assert api.fetch_participation_new_api_only("A", today, "5") == []
+        assert len(params) == 1 and params[0]["opengBgnDt"] == params[0]["opengEndDt"]
+        assert api.fetch_participation_new_api_only("A", "2025-01-01", "5", "13:15") == []
+        assert len(params) == 3 and params[-1]["pageNo"] == "1"
+
+
+def test_crawl_inserts_only_new_live_notices(db, monkeypatch):
+    today = datetime.now(KST).date()
+    future = (today + timedelta(days=1)).isoformat()
+    db.add_all([BidNotice(bid_ntce_no="known"), SystemSetting(key="max_future_days", value="2")])
+    db.commit()
+    sent, reads = [], []
+    original = crawl_service.max_future_days
+
+    def read(db):
+        reads.append(1)
+        return original(db)
+
+    monkeypatch.setattr(crawl_service, "max_future_days", read)
+    monkeypatch.setattr(
+        telegram_service, "send_notifications_to_users", lambda db, rows: sent.extend(rows)
+    )
+
+    class API:
+        participants = 2
+
+        def iter_bid_notices(self, *args):
+            yield (
+                [
+                    {"bid_ntce_no": n, "bid_clse_date": d}
+                    for n, d in [
+                        ("known", future),
+                        ("new", future),
+                        ("new", future),
+                        ("expired", "2020-01-01"),
+                        ("far", (today + timedelta(days=3)).isoformat()),
+                    ]
+                ],
+                1,
+                1,
+                5,
+            )
+
+        def iter_successful_bids(self, *args):
+            yield [{"bid_ntce_no": "result", "prtcpt_cnum": self.participants}], 1, 1, 1
+
+    api = API()
+    crawl_service.run_crawl(db, api, {})
+    api.participants = 3
+    crawl_service.run_crawl(db, api, {})
+    assert len(reads) == 2 and [row["bid_ntce_no"] for row in sent] == ["new"]
+    assert set(db.scalars(select(BidNotice.bid_ntce_no))) == {"known", "new", "expired"}
+    assert db.scalar(select(SuccessfulBid.prtcpt_cnum)) == 3
+
+
+def test_telegram_escapes_and_dry_run(db, monkeypatch):
+    row = {
+        "bid_ntce_nm": "<b>&",
+        "ntce_instt_nm": "기관 <x>",
+        "bid_ntce_url": " https://example.com/?a=1^b=2 ",
+    }
+    message = telegram_service.format_bid_notification(row)
+    assert "&lt;b&gt;&amp;" in message and "기관 &lt;x&gt;" in message and "1&amp;b=2" in message
+    monkeypatch.setattr(get_settings(), "TELEGRAM_BOT_TOKEN", "test")
+    monkeypatch.setattr(
+        httpx, "Client", lambda *a, **kw: pytest.fail("Dry-run opened an HTTP client")
+    )
+    telegram_service.send_notifications_to_users(db, [row])
+
+
+def test_worker_and_compatibility(client, db, monkeypatch):
+    sign_in(client, "admin")
+    started = client.post(
+        "/api/admin/batch/start", json={"start_date": "2026-01-01", "end_date": "2026-01-01"}
+    ).json()
+    assert client.get("/api/admin/batch/status").json()["is_running"]
+    assert client.post("/api/admin/batch/stop").json()["cancelRequested"]
+    assert db.get(CrawlJob, started["id"]).status == "stopped"
+    worker.heartbeat()
+    assert client.get("/api/admin/stats").json()["workerHeartbeat"]
+    job = client.post(
+        "/api/admin/jobs/crawl", json={"job_type": "historical", "params": {"targets": ["bids"]}}
+    ).json()
+
+    def pages(*args):
+        yield [], 1, 2, 0
+        client.post(f"/api/admin/jobs/{job['id']}/stop").raise_for_status()
+        yield [], 2, 2, 0
+        pytest.fail("Worker fetched a page after cancellation")
+
+    monkeypatch.setattr(G2BClient, "iter_bid_notices", pages)
+    assert worker.run_one()
+    db.expire_all()
+    row = db.get(CrawlJob, job["id"])
+    assert row.status == "stopped" and row.finished_at and row.progress_json["page"] == 1
+    assert not worker.run_one()
+
+
+def test_worker_restart_reaps_only_running_jobs_before_polling(db, monkeypatch):
+    running = CrawlJob(job_type="historical", status="running", progress_json={"page": 5})
+    queued = CrawlJob(job_type="batch")
+    completed = CrawlJob(job_type="manual", status="completed")
+    db.add_all([running, queued, completed])
+    db.commit()
+
+    def check_first_poll():
+        db.expire_all()
+        assert running.status == "failed"
+        assert running.error_message == "Interrupted by worker restart"
+        assert running.finished_at and running.progress_json == {"page": 5}
+        assert queued.status == "queued" and queued.finished_at is None
+        assert completed.status == "completed" and completed.error_message is None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(worker, "run_one", check_first_poll)
+    with pytest.raises(KeyboardInterrupt):
+        worker.main()
+
+
+@pytest.mark.parametrize("heartbeat", [None, "", "bad timestamp", "2000-01-01T00:00:00Z"])
+def test_stop_batch_unblocks_when_worker_is_unavailable(client, db, heartbeat):
+    sign_in(client, "admin")
+    db.add(CrawlJob(job_type="batch", status="running"))
+    if heartbeat is not None:
+        db.add(SystemSetting(key="worker_heartbeat", value=heartbeat))
+    db.commit()
+    assert client.post("/api/admin/batch/start").status_code == 409
+    stopped = client.post("/api/admin/batch/stop").json()
+    assert stopped["status"] == "stopped" and stopped["cancelRequested"] and stopped["finishedAt"]
+    assert client.post("/api/admin/batch/start").status_code == 202
+
+
+@pytest.mark.parametrize(("seconds_ago", "status"), [(60, "running"), (61, "stopped")])
+def test_batch_stop_heartbeat_boundary(client, db, monkeypatch, seconds_ago, status):
+    from app.api.routes import admin
+
+    now = datetime(2026, 12, 3, 1, 30)
+    monkeypatch.setattr(admin, "utcnow", lambda: now)
+    heartbeat = (now.replace(tzinfo=UTC) - timedelta(seconds=seconds_ago)).astimezone(KST)
+    db.add_all(
+        [
+            CrawlJob(job_type="batch", status="running"),
+            SystemSetting(key="worker_heartbeat", value=heartbeat.isoformat()),
+        ]
+    )
+    db.commit()
+    sign_in(client, "admin")
+    result = client.post("/api/admin/batch/stop").json()
+    assert result["status"] == status and result["cancelRequested"]
+    assert (result["finishedAt"] is None) == (status == "running")
