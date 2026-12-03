@@ -1,12 +1,7 @@
 export const count = (n: number | null | undefined) => (n == null ? '—' : n.toLocaleString('ko-KR'))
-export function formatKRW(n: number | null | undefined, full = false) {
+export function formatKRW(n: number | null | undefined, _full = false) {
   if (n == null || !Number.isFinite(n)) return '—'
-  if (full || Math.abs(n) < 10000) return count(n) + '원'
-  const unit = Math.abs(n) >= 100000000 ? 100000000 : 10000
-  return (
-    (n / unit).toLocaleString('ko-KR', { maximumFractionDigits: 2 }) +
-    (unit === 10000 ? '만원' : '억원')
-  )
+  return count(n) + '원'
 }
 export const formatRate = (n: number | null | undefined) => (n == null ? '—' : n.toFixed(2) + '%')
 const pad = (n: number) => String(n).padStart(2, '0')

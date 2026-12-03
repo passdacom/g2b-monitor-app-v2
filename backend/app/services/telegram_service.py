@@ -47,6 +47,8 @@ def send_notifications_to_users(db, bids):
                 if kw.is_active:
                     terms = includes if kw.keyword_type == "include" else excludes
                     terms.append(kw.keyword.casefold())
+            if not includes:
+                continue
             messages = []
             for bid in bids:
                 title = (bid.get("bid_ntce_nm") or "").casefold()
@@ -79,6 +81,11 @@ def _send(client, endpoint, recipient, message, logger):
         )
         response.raise_for_status()
     except httpx.HTTPError as exc:
+        detail = (
+            f"{type(exc).__name__} status={exc.response.status_code}"
+            if isinstance(exc, httpx.HTTPStatusError)
+            else type(exc).__name__
+        )
         logger.warning(
-            "Telegram delivery failed for user %d (%s)", recipient.user_id, type(exc).__name__
+            "Telegram delivery failed for user %d (%s)", recipient.user_id, detail
         )

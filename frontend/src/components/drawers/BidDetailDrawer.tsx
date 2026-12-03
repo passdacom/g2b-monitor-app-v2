@@ -71,7 +71,6 @@ export function BidDetailDrawer({
               <div key={name}>
                 <dt>{name}</dt>
                 <dd className="num">{formatKRW(n as number | null)}</dd>
-                <small className="num">{formatKRW(n as number | null, true)}</small>
               </div>
             ))}
           </dl>

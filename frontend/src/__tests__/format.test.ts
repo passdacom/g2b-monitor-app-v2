@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { formatDDay, formatKRW, formatRate, localDate, dateRange, safeUrl } from '../lib/format'
 describe('조달 표시 형식', () => {
-  it('displays Korean amounts, including the exact won value', () => {
-    expect(formatKRW(125000000)).toBe('1.25억원')
-    expect(formatKRW(230000)).toBe('23만원')
+  it('displays Korean amounts in exact won', () => {
+    expect(formatKRW(125000000)).toBe('125,000,000원')
+    expect(formatKRW(230000)).toBe('230,000원')
     expect(formatKRW(125000000, true)).toBe('125,000,000원')
     expect(formatKRW(0)).toBe('0원')
     expect(formatKRW(null)).toBe('—')

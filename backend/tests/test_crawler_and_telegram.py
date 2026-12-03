@@ -7,7 +7,16 @@ from sqlalchemy import select
 
 from app import worker
 from app.core.config import get_settings
-from app.db.models import BidNotice, CrawlJob, SuccessfulBid, SystemSetting
+from app.db.models import (
+    BidNotice,
+    CrawlJob,
+    FilterKeyword,
+    KeywordGroup,
+    SuccessfulBid,
+    SystemSetting,
+    User,
+    UserSettings,
+)
 from app.services import crawl_service, telegram_service
 from app.services.g2b_client import KST, G2BClient, ParticipationFetchError
 
@@ -310,6 +319,60 @@ def test_telegram_escapes_and_dry_run(db, monkeypatch):
         httpx, "Client", lambda *a, **kw: pytest.fail("Dry-run opened an HTTP client")
     )
     telegram_service.send_notifications_to_users(db, [row])
+
+
+def test_telegram_skips_empty_include_group_and_logs_status(db, monkeypatch, caplog):
+    import json
+    import logging
+
+    admin = db.scalar(select(User).filter_by(username="admin"))
+    member = db.scalar(select(User).filter_by(username="member"))
+    empty_group = KeywordGroup(user_id=member.id, group_name="empty", is_active=True)
+    active_group = KeywordGroup(user_id=admin.id, group_name="active", is_active=True)
+    db.add_all([empty_group, active_group])
+    db.flush()
+    db.add_all(
+        [
+            FilterKeyword(
+                user_id=admin.id, group_id=active_group.id, keyword="보험", keyword_type="include"
+            ),
+            UserSettings(
+                user_id=member.id,
+                telegram_enabled=True,
+                telegram_chat_id="111",
+                telegram_group_id=empty_group.id,
+            ),
+            UserSettings(
+                user_id=admin.id,
+                telegram_enabled=True,
+                telegram_chat_id="222",
+                telegram_group_id=active_group.id,
+            ),
+        ]
+    )
+    db.commit()
+
+    posted = []
+
+    def handle(req):
+        chat_id = json.loads(req.content)["chat_id"]
+        posted.append(chat_id)
+        return httpx.Response(403, request=req)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(get_settings(), "TELEGRAM_DRY_RUN", False)
+    monkeypatch.setattr(get_settings(), "TELEGRAM_BOT_TOKEN", "test")
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *a, **kw: real_client(transport=httpx.MockTransport(handle)),
+    )
+    with caplog.at_level(logging.WARNING, logger="g2b.crawl"):
+        telegram_service.send_notifications_to_users(
+            db, [{"bid_ntce_nm": "화재보험 공고", "ntce_instt_nm": "조달청"}]
+        )
+    assert posted == ["222"]
+    assert "HTTPStatusError status=403" in caplog.text
 
 
 def test_worker_and_compatibility(client, db, monkeypatch):
