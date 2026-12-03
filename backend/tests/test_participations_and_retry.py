@@ -103,3 +103,30 @@ def test_retry_order_skips_and_limit(db):
 
     assert run_retry_batch(db, Client(), 100) == 30
     assert calls == [f"B{i:02}" for i in range(31, 1, -1)]
+
+
+def test_replace_participations_infers_winner(db):
+    db.add(
+        SuccessfulBid(
+            bid_ntce_no="W1",
+            prtcpt_cnum=2,
+            sucsfbid_cmpny_nm="삼성화재해상보험 주식회사",
+            sucsfbid_amt=1220585500,
+        )
+    )
+    db.flush()
+    items = [
+        {"cmpny_nm": "삼성화재해상보험 주식회사", "bid_amt": 1220585500, "rank": 1, "sucsf_yn": None},
+        {"cmpny_nm": "메리츠화재해상보험주식회사", "bid_amt": 1227226448, "rank": 2, "sucsf_yn": None},
+    ]
+    assert replace_participations(db, "W1", items) == 2
+    db.commit()
+    rows = db.scalars(
+        select(BidParticipation)
+        .where(BidParticipation.bid_ntce_no == "W1")
+        .order_by(BidParticipation.rank)
+    ).all()
+    assert [(r.cmpny_nm, r.sucsf_yn) for r in rows] == [
+        ("삼성화재해상보험 주식회사", "Y"),
+        ("메리츠화재해상보험주식회사", None),
+    ]

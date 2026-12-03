@@ -17,6 +17,9 @@ KST = ZoneInfo("Asia/Seoul")
 STANDARD = "https://apis.data.go.kr/1230000/ao/PubDataOpnStdService"
 NOTICES = f"{STANDARD}/getDataSetOpnStdBidPblancInfo"
 PARTICIPATIONS = f"{STANDARD}/getDataSetOpnStdScsbidInfo"
+DIRECT_PARTICIPATIONS = (
+    "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoOpengCompt"
+)
 RESULTS = "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoServc"
 DIVISIONS = {"용역": "5", "물품": "1", "공사": "3", "외자": "2"}
 MAX_PARTICIPATION_PAGES = 20
@@ -87,18 +90,47 @@ def normalize_result(item):
 
 def candidate(item):
     rank = number(item.get("opengRank"))
+    rate = item.get("bidprcRt") if item.get("bidprcRt") is not None else item.get("bidprcrt")
     return {
         "bid_ntce_no": item.get("bidNtceNo"),
         "order": str(item.get("bidNtceOrd") or ""),
-        "bsns_no": item.get("bidprcCorpBizrno"),
-        "cmpny_nm": item.get("bidprcCorpNm"),
-        "ceo_nm": item.get("bidprcCorpCeoNm"),
+        "rbid_no": str(item.get("rbidNo") or ""),
+        "bsns_no": item.get("bidprcCorpBizrno") or item.get("prcbdrBizno"),
+        "cmpny_nm": item.get("bidprcCorpNm") or item.get("prcbdrNm"),
+        "ceo_nm": item.get("bidprcCorpCeoNm") or item.get("prcbdrCeoNm"),
         "bid_amt": number(item.get("bidprcAmt")),
-        "bid_rate": number(item.get("bidprcRt"), float),
+        "bid_rate": number(rate, float),
         "sucsf_yn": item.get("sucsfYn"),
         "rank": 1 if rank is None and item.get("sucsfYn") == "Y" else rank,
-        "note": item.get("rmk") or item.get("dqlfctnRsn"),
+        "note": item.get("rmk") or item.get("rmrk") or item.get("dqlfctnRsn"),
     }
+
+
+def _finalize_participations(matches, order):
+    if order is not None:
+        matches = [row for row in matches if row["order"] == str(order)]
+    if len({row["order"] for row in matches}) > 1:
+        raise ParticipationFetchError("Multiple bid orders in participation results")
+    rbids = {row["rbid_no"] for row in matches if row["rbid_no"]}
+    if len(rbids) > 1:
+        latest_rbid = max(rbids)
+        matches = [row for row in matches if row["rbid_no"] == latest_rbid]
+    unique = {}
+    for row in matches:
+        if row["bsns_no"] or row["cmpny_nm"]:
+            identity = row["bsns_no"] or (
+                row["cmpny_nm"],
+                row["rank"],
+                row["bid_amt"],
+                row["bid_rate"],
+            )
+            unique.setdefault(
+                identity,
+                {k: v for k, v in row.items() if k not in {"order", "bid_ntce_no", "rbid_no"}},
+            )
+    if not unique:
+        return []
+    return sorted(unique.values(), key=lambda row: (row["rank"] is None, row["rank"] or 0))
 
 
 class G2BClient:
@@ -235,6 +267,23 @@ class G2BClient:
                 self._cache.popitem(last=False)
         return matches
 
+    def _direct_matches(self, no, order):
+        params = {"bidNtceNo": no}
+        if order is not None and str(order) != "":
+            params["bidNtceOrd"] = str(order)
+        matches = []
+        for items, _, _, _ in self._pages(
+            DIRECT_PARTICIPATIONS,
+            params,
+            self.participation_page_size,
+            strict=True,
+            max_pages=MAX_PARTICIPATION_PAGES,
+        ):
+            for item in items:
+                if not item.get("bidNtceNo") or item.get("bidNtceNo") == no:
+                    matches.append(candidate(item))
+        return matches
+
     def fetch_participation_new_api_only(
         self, bid_ntce_no, openg_date, bsns_div_cd=None, openg_tm=None, bid_ntce_ord=None
     ):
@@ -257,31 +306,23 @@ class G2BClient:
         order = (
             bid_ntce_ord if bid_ntce_ord is not None else (suffix if no != bid_ntce_no else None)
         )
+        try:
+            direct = self._direct_matches(no, order)
+        except G2BError as exc:
+            if not windows:
+                raise ParticipationFetchError(str(exc)) from exc
+            direct = []
+        if direct:
+            result = _finalize_participations(direct, order)
+            if result:
+                return result
         for start, end, max_pages in windows:
             for division in [bsns_div_cd] if bsns_div_cd else DIVISIONS.values():
                 try:
                     matches = self._range_matches(no, division, start, end, max_pages)
                 except G2BError as exc:
                     raise ParticipationFetchError(str(exc)) from exc
-                if order is not None:
-                    matches = [row for row in matches if row["order"] == str(order)]
-                if len({row["order"] for row in matches}) > 1:
-                    raise ParticipationFetchError("Multiple bid orders in participation results")
-                unique = {}
-                for row in matches:
-                    if row["bsns_no"] or row["cmpny_nm"]:
-                        identity = row["bsns_no"] or (
-                            row["cmpny_nm"],
-                            row["rank"],
-                            row["bid_amt"],
-                            row["bid_rate"],
-                        )
-                        unique.setdefault(
-                            identity,
-                            {k: v for k, v in row.items() if k not in {"order", "bid_ntce_no"}},
-                        )
-                if unique:
-                    return sorted(
-                        unique.values(), key=lambda row: (row["rank"] is None, row["rank"] or 0)
-                    )
+                result = _finalize_participations(matches, order)
+                if result:
+                    return result
         return []

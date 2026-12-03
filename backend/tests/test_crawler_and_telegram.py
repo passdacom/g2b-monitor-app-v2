@@ -77,9 +77,13 @@ def test_results_stream_one_day_at_a_time():
 )
 def test_bad_participation_pages_do_not_enter_cache(pages):
     it = iter(pages)
-    with G2BClient(
-        participation_page_size=2, transport=httpx.MockTransport(lambda req: response(*next(it)))
-    ) as api:
+
+    def handle(req):
+        if req.url.path.endswith("getOpengResultListInfoOpengCompt"):
+            return response([], 0)
+        return response(*next(it))
+
+    with G2BClient(participation_page_size=2, transport=httpx.MockTransport(handle)) as api:
         with pytest.raises(ParticipationFetchError):
             api.fetch_participation_new_api_only("A", "2026-01-01", "5", "09:00")
         assert not api._cache
@@ -89,6 +93,8 @@ def test_past_fallback_and_slim_cache():
     calls = []
 
     def handle(req):
+        if req.url.path.endswith("getOpengResultListInfoOpengCompt"):
+            return response([], 0)
         params = req.url.params
         calls.append(params)
         if params["opengBgnDt"] == params["opengEndDt"]:
@@ -124,6 +130,8 @@ def test_today_guard_and_settled_day_page_limit():
     params = []
 
     def handle(req):
+        if req.url.path.endswith("getOpengResultListInfoOpengCompt"):
+            return response([], 0)
         p = req.url.params
         params.append(p)
         return response([], 0) if p["opengBgnDt"] == p["opengEndDt"] else response([{}], 21000)
@@ -141,6 +149,8 @@ def test_minute_window_page_limit():
     params = []
 
     def handle(req):
+        if req.url.path.endswith("getOpengResultListInfoOpengCompt"):
+            return response([], 0)
         params.append(req.url.params)
         return response([{"bidNtceNo": "A"}], 21000)
 
@@ -148,6 +158,94 @@ def test_minute_window_page_limit():
         assert api.fetch_participation_new_api_only("A", "2025-01-01", "5", "13:15") == []
         assert len(params) == 2
         assert all(p["pageNo"] == "1" for p in params)
+
+
+def test_direct_participation_api_primary():
+    paths = []
+
+    def handle(req):
+        paths.append(req.url.path)
+        assert req.url.params["bidNtceNo"] == "R26BK01850692"
+        assert req.url.params["bidNtceOrd"] == "000"
+        return response(
+            [
+                {
+                    "bidNtceNo": "R26BK01850692",
+                    "bidNtceOrd": "000",
+                    "rbidNo": "000",
+                    "opengRank": "1",
+                    "prcbdrBizno": "old",
+                    "prcbdrNm": "옛업체",
+                    "prcbdrCeoNm": "홍길동",
+                    "bidprcAmt": "100",
+                    "bidprcrt": "70.0",
+                    "rmrk": "정상",
+                },
+                {
+                    "bidNtceNo": "R26BK01850692",
+                    "bidNtceOrd": "000",
+                    "rbidNo": "001",
+                    "opengRank": "2",
+                    "prcbdrBizno": "222",
+                    "prcbdrNm": "이순위",
+                    "prcbdrCeoNm": "이몽룡",
+                    "bidprcAmt": "200",
+                    "bidprcrt": "75.5",
+                    "rmrk": "정상",
+                },
+                {
+                    "bidNtceNo": "R26BK01850692",
+                    "bidNtceOrd": "000",
+                    "rbidNo": "001",
+                    "opengRank": "1",
+                    "prcbdrBizno": "111",
+                    "prcbdrNm": "일순위",
+                    "prcbdrCeoNm": "성춘향",
+                    "bidprcAmt": "150",
+                    "bidprcrt": "72.6",
+                    "rmrk": "정상",
+                },
+            ],
+            3,
+        )
+
+    with G2BClient(transport=httpx.MockTransport(handle)) as api:
+        items = api.fetch_participation_new_api_only(
+            "R26BK01850692", "2026-12-03", "5", "11:00", "000"
+        )
+        assert len(paths) == 1
+        assert paths[0].endswith("getOpengResultListInfoOpengCompt")
+        assert [row["cmpny_nm"] for row in items] == ["일순위", "이순위"]
+        assert items[0]["bsns_no"] == "111"
+        assert items[0]["bid_rate"] == 72.6
+        assert items[0]["note"] == "정상"
+
+
+def test_direct_participation_fallback_on_error():
+    paths = []
+
+    def handle(req):
+        paths.append(req.url.path)
+        if req.url.path.endswith("getOpengResultListInfoOpengCompt"):
+            return httpx.Response(500)
+        return response(
+            [
+                {
+                    "bidNtceNo": "A",
+                    "bidNtceOrd": "000",
+                    "bidprcCorpBizrno": "123",
+                    "bidprcCorpNm": "폴백사",
+                    "opengRank": "1",
+                }
+            ],
+            1,
+        )
+
+    with G2BClient(sleep=lambda _: None, transport=httpx.MockTransport(handle)) as api:
+        items = api.fetch_participation_new_api_only("A", "2026-01-01", "5", "09:00", "000")
+        assert any(p.endswith("getOpengResultListInfoOpengCompt") for p in paths)
+        assert any(p.endswith("getDataSetOpnStdScsbidInfo") for p in paths)
+        assert items[0]["cmpny_nm"] == "폴백사"
 
 
 def test_crawl_inserts_only_new_live_notices(db, monkeypatch):

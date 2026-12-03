@@ -30,9 +30,25 @@ def replace_participations(db, bid_ntce_no, items):
     )
     if not bid or (bid.prtcpt_cnum is not None and len(items) < bid.prtcpt_cnum):
         return 0
+    payload = []
+    for row in items:
+        data = dict(row, bid_ntce_no=bid_ntce_no)
+        if (
+            data.get("sucsf_yn") is None
+            and not bid.fail_reason
+            and bid.sucsfbid_cmpny_nm
+            and (data.get("cmpny_nm") or "").strip() == bid.sucsfbid_cmpny_nm.strip()
+            and (
+                bid.sucsfbid_amt is None
+                or data.get("bid_amt") is None
+                or data["bid_amt"] == bid.sucsfbid_amt
+            )
+        ):
+            data["sucsf_yn"] = "Y"
+        payload.append(data)
     with db.begin_nested():
         db.execute(delete(BidParticipation).where(BidParticipation.bid_ntce_no == bid_ntce_no))
-        db.execute(insert(BidParticipation), [dict(row, bid_ntce_no=bid_ntce_no) for row in items])
+        db.execute(insert(BidParticipation), payload)
     return len(items)
 
 
