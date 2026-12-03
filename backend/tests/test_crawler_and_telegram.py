@@ -137,6 +137,19 @@ def test_today_guard_and_settled_day_page_limit():
         assert len(params) == 3 and params[-1]["pageNo"] == "1"
 
 
+def test_minute_window_page_limit():
+    params = []
+
+    def handle(req):
+        params.append(req.url.params)
+        return response([{"bidNtceNo": "A"}], 21000)
+
+    with G2BClient(transport=httpx.MockTransport(handle)) as api:
+        assert api.fetch_participation_new_api_only("A", "2025-01-01", "5", "13:15") == []
+        assert len(params) == 2
+        assert all(p["pageNo"] == "1" for p in params)
+
+
 def test_crawl_inserts_only_new_live_notices(db, monkeypatch):
     today = datetime.now(KST).date()
     future = (today + timedelta(days=1)).isoformat()

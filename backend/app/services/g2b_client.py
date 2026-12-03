@@ -19,6 +19,7 @@ NOTICES = f"{STANDARD}/getDataSetOpnStdBidPblancInfo"
 PARTICIPATIONS = f"{STANDARD}/getDataSetOpnStdScsbidInfo"
 RESULTS = "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoServc"
 DIVISIONS = {"용역": "5", "물품": "1", "공사": "3", "외자": "2"}
+MAX_PARTICIPATION_PAGES = 20
 
 
 class G2BError(RuntimeError):
@@ -248,9 +249,9 @@ class G2BClient:
         minute = (openg_tm or "").replace(":", "")[:4]
         windows = []
         if re.fullmatch(r"(?:[01]\d|2[0-3])[0-5]\d", minute):
-            windows.append((prefix + minute, prefix + minute, None))
+            windows.append((prefix + minute, prefix + minute, MAX_PARTICIPATION_PAGES))
         if day < today:
-            windows.append((prefix + "0000", prefix + "2359", 20))
+            windows.append((prefix + "0000", prefix + "2359", MAX_PARTICIPATION_PAGES))
         base, sep, suffix = bid_ntce_no.rpartition("-")
         no = base if sep and suffix.isdigit() else bid_ntce_no
         order = (
