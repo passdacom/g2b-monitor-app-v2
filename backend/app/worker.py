@@ -115,7 +115,7 @@ def main():
         signal.signal(sig, lambda *_: stopping.set())
     logger = get_logger("g2b.worker", "worker.log")
     scheduler = BackgroundScheduler(timezone=KST)
-    scheduler.add_job(heartbeat, "interval", seconds=3, max_instances=1, coalesce=True)
+    scheduler.add_job(heartbeat, "interval", seconds=10, max_instances=1, coalesce=True)
     if get_settings().ENABLE_SCHEDULER:
         scheduler.add_job(enqueue, "cron", hour="9,12,15,18,21", minute=0, args=["scheduled"])
         scheduler.add_job(enqueue, "cron", minute=30, args=["retry"])
@@ -128,7 +128,7 @@ def main():
                 run_one()
             except Exception:
                 logger.exception("Job polling failed")
-            stopping.wait(3)
+            stopping.wait(10)
     finally:
         scheduler.shutdown()
 

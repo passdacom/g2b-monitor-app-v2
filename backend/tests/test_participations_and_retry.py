@@ -1,6 +1,10 @@
+from datetime import datetime, timedelta
+from unittest.mock import Mock
+
 from sqlalchemy import select
 
 from app.db.models import BidParticipation, SuccessfulBid
+from app.services.g2b_client import KST
 from app.services.retry_service import replace_participations, run_retry_batch
 
 
@@ -21,8 +25,8 @@ def test_partial_preserves_and_retry_is_bounded(db, client):
 
     api = Partial()
     assert not replace_participations(db, "A", [])
-    assert run_retry_batch(db, api) == 1
-    assert run_retry_batch(db, api) == 0
+    assert run_retry_batch(db, api, lookback_days=None) == 1
+    assert run_retry_batch(db, api, lookback_days=None) == 0
     assert api.cleared
     assert db.scalar(select(SuccessfulBid.participation_retry_count)) == 1
     assert db.scalar(select(BidParticipation.cmpny_nm)) == "existing"
@@ -101,8 +105,27 @@ def test_retry_order_skips_and_limit(db):
         def clear_participation_cache(self):
             pass
 
-    assert run_retry_batch(db, Client(), 100) == 30
+    assert run_retry_batch(db, Client(), 100, lookback_days=None) == 30
     assert calls == [f"B{i:02}" for i in range(31, 1, -1)]
+
+
+def test_retry_respects_lookback_days(db):
+    today = datetime.now(KST).date()
+    for name, days in [("recent", 1), ("boundary", 30), ("old", 31)]:
+        openg_date = (today - timedelta(days=days)).isoformat()
+        db.add(SuccessfulBid(bid_ntce_no=name, openg_date=openg_date))
+    db.commit()
+    api = Mock()
+    api.fetch_participation_new_api_only.return_value = [{"cmpny_nm": "ok"}]
+
+    assert run_retry_batch(db, api) == 2
+    assert [call.args[0] for call in api.fetch_participation_new_api_only.call_args_list] == [
+        "recent",
+        "boundary",
+    ]
+    assert set(db.scalars(select(BidParticipation.bid_ntce_no))) == {"recent", "boundary"}
+    old_retries = select(SuccessfulBid.participation_retry_count).filter_by(bid_ntce_no="old")
+    assert db.scalar(old_retries) == 0
 
 
 def test_replace_participations_infers_winner(db):

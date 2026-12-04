@@ -1,11 +1,11 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import delete, func, insert, or_, select
 
 from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.db.models import BidNotice, BidParticipation, SuccessfulBid
-from app.services.g2b_client import DIVISIONS, ParticipationFetchError
+from app.services.g2b_client import DIVISIONS, KST, ParticipationFetchError
 
 
 def fetch_for_bid(db, api, bid):
@@ -52,33 +52,44 @@ def replace_participations(db, bid_ntce_no, items):
     return len(items)
 
 
-def run_retry_batch(db, api, limit=30, checkpoint=None):
+def run_retry_batch(db, api, limit=30, checkpoint=None, lookback_days: int | None = 30):
     actual = (
         select(func.count(BidParticipation.id))
         .where(BidParticipation.bid_ntce_no == SuccessfulBid.bid_ntce_no)
         .scalar_subquery()
     )
-    eligible = (
-        select(SuccessfulBid)
-        .where(
-            SuccessfulBid.fail_reason.is_(None),
-            SuccessfulBid.participation_retry_count < 5,
-            or_(
-                SuccessfulBid.participation_last_tried_at.is_(None),
-                SuccessfulBid.participation_last_tried_at < utcnow() - timedelta(minutes=30),
-            ),
-            actual < func.coalesce(SuccessfulBid.prtcpt_cnum, 1),
-        )
-        .order_by(SuccessfulBid.openg_date.desc().nulls_last(), SuccessfulBid.id.desc())
-    )
+    conditions = [
+        SuccessfulBid.fail_reason.is_(None),
+        SuccessfulBid.participation_retry_count < 5,
+        or_(
+            SuccessfulBid.participation_last_tried_at.is_(None),
+            SuccessfulBid.participation_last_tried_at < utcnow() - timedelta(minutes=30),
+        ),
+        actual < func.coalesce(SuccessfulBid.prtcpt_cnum, 1),
+    ]
+    if lookback_days is not None:
+        cutoff = datetime.now(KST).date() - timedelta(days=lookback_days)
+        conditions.append(SuccessfulBid.openg_date >= cutoff.isoformat())
+    eligible = select(SuccessfulBid).where(*conditions)
+    batch_limit = min(limit, 30)
     attempts = 0
     try:
-        for _ in range(min(limit, 30)):
+        if batch_limit <= 0:
+            return 0
+        candidate_ids = db.scalars(
+            select(SuccessfulBid.id)
+            .where(*conditions)
+            .order_by(SuccessfulBid.openg_date.desc().nulls_last(), SuccessfulBid.id.desc())
+            .limit(batch_limit)
+        ).all()
+        for bid_id in candidate_ids:
             if checkpoint:
                 checkpoint({"attempts": attempts})
-            bid = db.scalar(eligible.limit(1).with_for_update(skip_locked=True))
+            bid = db.scalar(
+                eligible.where(SuccessfulBid.id == bid_id).with_for_update(skip_locked=True)
+            )
             if bid is None:
-                break
+                continue
             bid.participation_retry_count += 1
             bid.participation_last_tried_at = utcnow()
             db.commit()
