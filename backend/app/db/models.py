@@ -162,7 +162,7 @@ class UserSettings(Base):
     default_sort: Mapped[str | None] = mapped_column(String(20), default="bid_clse_date")
     default_use_keywords: Mapped[bool | None] = mapped_column(default=True)
     default_date_range: Mapped[int | None] = mapped_column(default=7)
-    telegram_chat_id: Mapped[str | None] = mapped_column(String(50), default="")
+    telegram_chat_id: Mapped[str | None] = mapped_column(String(500), default="")
     telegram_enabled: Mapped[bool | None] = mapped_column(default=False)
     telegram_group_id: Mapped[int | None]
     updated_at: Mapped[UpdatedAt]

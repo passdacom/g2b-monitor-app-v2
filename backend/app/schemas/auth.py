@@ -15,7 +15,7 @@ class SettingsUpdate(Input):
     default_use_keywords: bool = True
     default_date_range: int = Field(default=7, ge=0)
     theme: str = Field(default="dark", min_length=1, max_length=20)
-    telegram_chat_id: str = Field(default="", max_length=50)
+    telegram_chat_id: str = Field(default="", max_length=500)
     telegram_enabled: bool = False
     telegram_group_id: int | None = None
 

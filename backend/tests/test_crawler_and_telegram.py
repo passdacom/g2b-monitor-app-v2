@@ -375,6 +375,187 @@ def test_telegram_skips_empty_include_group_and_logs_status(db, monkeypatch, cap
     assert "HTTPStatusError status=403" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, []),
+        ("", []),
+        (" , \n\t, ", []),
+        ("111, 222, 111, -100333", ["111", "222", "-100333"]),
+        (" 111\n222\t-100333 111,,222\r\n ", ["111", "222", "-100333"]),
+    ],
+)
+def test_telegram_parse_chat_ids_preserves_unique_order(raw, expected):
+    assert telegram_service.parse_chat_ids(raw) == expected
+
+
+def test_telegram_detailed_notification_escapes_and_formats_won():
+    from html import unescape
+    from html.parser import HTMLParser
+
+    class Links(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.hrefs = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                self.hrefs.append(dict(attrs)["href"])
+
+    deadline = (datetime.now(KST).date() + timedelta(days=3)).isoformat()
+    bid = {
+        "bid_ntce_no": "TEST<&001",
+        "bid_ntce_ord": "000",
+        "bsns_div_nm": "용역",
+        "bid_ntce_nm": "보험 <특약> & 보장",
+        "dmnd_instt_nm": "수요 <기관> & 본부",
+        "ntce_instt_nm": "공고 <기관> & 지사",
+        "asign_bdgt_amt": 1234567890,
+        "presmpt_prce": 1681250000,
+        "cntrct_cncls_mthd_nm": "제한 <경쟁> & 협상",
+        "bidwinr_dcsn_mthd_nm": "적격 <심사>",
+        "bid_clse_date": deadline,
+        "bid_clse_tm": "18:00",
+        "openg_date": deadline,
+        "openg_tm": "19:00",
+        "bid_ntce_url": " https://example.com/notice?a=1^b=2 ",
+    }
+    message = telegram_service.format_bid_notification(
+        bid, matched_keywords=["보험", "<특약>&"], index=1
+    )
+    assert message.startswith("1. <b>[용역] 보험 &lt;특약&gt; &amp; 보장</b>")
+    for escaped in (
+        "TEST&lt;&amp;001",
+        "수요 &lt;기관&gt; &amp; 본부",
+        "(공고: 공고 &lt;기관&gt; &amp; 지사)",
+        "제한 &lt;경쟁&gt; &amp; 협상",
+        "적격 &lt;심사&gt;",
+        "&lt;특약&gt;&amp;",
+    ):
+        assert escaped in message
+    plain = unescape(message)
+    assert "1,234,567,890원" in plain
+    assert "• 추정가격: 1,681,250,000원 (배정예산: 1,234,567,890원)" in plain
+    assert ">입찰 공고 보기</a>" in message and ">G2B 모니터에서 보기</a>" in message
+    assert "억원" not in plain and "만원" not in plain
+    assert f"{deadline} 18:00" in plain and "D-3" in plain
+    assert f"{deadline} 19:00" in plain
+    assert "마감" in plain and "개찰" in plain and "매칭" in plain
+    links = Links()
+    links.feed(message)
+    assert len(links.hrefs) == 2
+    assert "https://example.com/notice?a=1&b=2" in links.hrefs
+    assert any(url.startswith("https://g2b.ttacom.net") for url in links.hrefs)
+    custom = telegram_service.format_bid_notification(
+        bid, app_url="https://app.example.test/?a=1&b=2"
+    )
+    assert "https://app.example.test/" in custom
+    assert "a=1&amp;b=2" in custom
+    assert "<특약>" not in message and "<기관>" not in message
+
+
+@pytest.mark.parametrize("notice", [None, "수요처"])
+def test_telegram_single_agency_and_invalid_url(notice):
+    message = telegram_service.format_bid_notification(
+        {"dmnd_instt_nm": "수요처", "ntce_instt_nm": notice, "bid_ntce_url": "https:///"}
+    )
+    assert "• 기관: 수요처\n" in message and "(공고:" not in message
+    assert "입찰 공고 보기" not in message and "G2B 모니터에서 보기" in message
+
+
+def test_telegram_multichat_chunks_reused_after_forbidden(db, monkeypatch, caplog):
+    import json
+    import logging
+    import re
+
+    admin = db.scalar(select(User).filter_by(username="admin"))
+    group = KeywordGroup(user_id=admin.id, group_name="보험 <회귀> & 그룹", is_active=True)
+    db.add(group)
+    db.flush()
+    db.add_all(
+        [
+            FilterKeyword(
+                user_id=admin.id, group_id=group.id, keyword="보험", keyword_type="include"
+            ),
+            UserSettings(
+                user_id=admin.id,
+                telegram_enabled=True,
+                telegram_chat_id="111, 222, 111, -100333",
+                telegram_group_id=group.id,
+            ),
+        ]
+    )
+    db.commit()
+    posted = []
+
+    def handle(request):
+        assert request.url.host == "api.telegram.org"
+        assert request.url.path == "/bottest-only-token/sendMessage"
+        payload = json.loads(request.content)
+        posted.append(payload)
+        status = 403 if payload["chat_id"] == "111" else 200
+        return httpx.Response(status, json={"ok": status == 200}, request=request)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(get_settings(), "TELEGRAM_DRY_RUN", False)
+    monkeypatch.setattr(get_settings(), "TELEGRAM_BOT_TOKEN", "test-only-token")
+    monkeypatch.setattr(
+        httpx, "Client", lambda *a, **kw: real_client(transport=httpx.MockTransport(handle))
+    )
+    bids = [
+        {
+            "bid_ntce_no": f"TEST-{number:03}",
+            "bid_ntce_nm": f"보험 회귀-{number:03} " + "상세내용 " * 35,
+            "bsns_div_nm": "용역",
+            "ntce_instt_nm": "테스트 기관",
+            "bid_ntce_url": f"https://example.com/notices/{number}",
+        }
+        for number in range(24)
+    ]
+    with caplog.at_level(logging.WARNING, logger="g2b.crawl"):
+        telegram_service.send_notifications_to_users(db, bids)
+
+    assert {payload["chat_id"] for payload in posted} == {"111", "222", "-100333"}
+    messages = {
+        chat_id: [p["text"] for p in posted if p["chat_id"] == chat_id]
+        for chat_id in ("111", "222", "-100333")
+    }
+    assert len(messages["222"]) > 1
+    assert messages["111"] == messages["222"] == messages["-100333"]
+    chunks = messages["222"]
+    for number, text in enumerate(chunks, start=1):
+        assert len(text) <= 4000
+        assert f"({number}/{len(chunks)})" in text
+        assert "보험 &lt;회귀&gt; &amp; 그룹" in text
+    combined = "\n".join(chunks)
+    assert re.findall(r"회귀-\d{3}", combined) == [f"회귀-{n:03}" for n in range(24)]
+    for payload in posted:
+        assert payload["parse_mode"] == "HTML"
+        assert payload["disable_web_page_preview"] is True
+    assert "HTTPStatusError status=403" in caplog.text
+    assert "test-only-token" not in caplog.text
+    assert "api.telegram.org/bot" not in caplog.text
+
+
+def test_telegram_settings_accept_many_chat_ids_and_reject_501_chars(client, db):
+    assert db.get_bind().dialect.name == "sqlite"
+    assert sign_in(client, "admin").status_code == 200
+    chat_ids = ", ".join(f"-10090000000{number:02}" for number in range(10))
+    assert len(chat_ids) > 100
+    saved = client.put("/api/auth/settings", json={"telegramChatId": chat_ids})
+    assert saved.status_code == 200
+    assert saved.json()["telegramChatId"] == chat_ids
+    fetched = client.get("/api/auth/settings")
+    assert fetched.status_code == 200
+    assert fetched.json()["telegramChatId"] == chat_ids
+    db.expire_all()
+    admin = db.scalar(select(User).filter_by(username="admin"))
+    assert db.scalar(select(UserSettings).filter_by(user_id=admin.id)).telegram_chat_id == chat_ids
+    rejected = client.put("/api/auth/settings", json={"telegramChatId": "9" * 501})
+    assert rejected.status_code == 422
+    assert client.get("/api/auth/settings").json()["telegramChatId"] == chat_ids
+
+
 def test_worker_and_compatibility(client, db, monkeypatch):
     sign_in(client, "admin")
     started = client.post(

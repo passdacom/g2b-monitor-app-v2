@@ -40,7 +40,7 @@ export function UserSettingsModal({
                 defaultDateRange: v.defaultDateRange,
                 theme: v.theme,
                 telegramEnabled: v.telegramEnabled,
-                telegramChatId: v.telegramChatId,
+                telegramChatId: (v.telegramChatId || '').trim(),
                 telegramGroupId: v.telegramGroupId,
               }
               const result = await api<Settings>('/auth/settings', 'PUT', body)
@@ -119,9 +119,10 @@ export function UserSettingsModal({
               Telegram Chat ID
               <input
                 required={v.telegramEnabled}
-                maxLength={50}
+                maxLength={500}
+                placeholder="예: 123456789, 987654321 (쉼표로 여러 ID 입력 가능)"
                 value={v.telegramChatId || ''}
-                onChange={(e) => update('telegramChatId', e.target.value.trim())}
+                onChange={(e) => update('telegramChatId', e.target.value)}
               />
             </label>
             <label className="field">
@@ -157,11 +158,11 @@ export function UserSettingsModal({
             </li>
             <li>
               <strong>Chat ID 확인</strong>
-              <p>텔레그램에서 @userinfobot에 메시지를 보내 개인 채팅 ID를 확인하세요</p>
+              <p>개인 수신자는 각자 알림 봇에서 /start를 누른 뒤 @userinfobot에서 개인 Chat ID를 확인하세요. 그룹으로 받으려면 해당 그룹에 알림 봇을 추가하세요.</p>
             </li>
             <li>
               <strong>수신 조건 저장</strong>
-              <p>채팅 ID와 키워드 그룹을 선택하고 새 공고 알림을 켠 뒤 설정을 저장하세요</p>
+              <p>개인·그룹 Chat ID를 쉼표로 구분해 입력하면 모두 같은 알림을 받습니다. 키워드 그룹을 선택하고 새 공고 알림을 켠 뒤 설정을 저장하세요.</p>
             </li>
           </ol>
         </Overlay>
