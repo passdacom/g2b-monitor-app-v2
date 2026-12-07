@@ -1,8 +1,9 @@
 import signal
+from datetime import timedelta
 from threading import Event
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -45,6 +46,46 @@ def reap_stale_jobs():
                 status="failed", error_message="Interrupted by worker restart", finished_at=utcnow()
             )
         )
+
+
+def prune_old_jobs(retention_days: int = 30, keep_recent: int = 200) -> int:
+    """Delete terminal crawl jobs older than retention_days while preserving sync/batch pointers."""
+    cutoff = utcnow() - timedelta(days=retention_days)
+    with SessionLocal.begin() as db:
+        preserve_ids = set()
+        if keep_recent > 0:
+            preserve_ids.update(
+                db.scalars(select(CrawlJob.id).order_by(CrawlJob.id.desc()).limit(keep_recent))
+            )
+        last_sync_id = db.scalar(
+            select(CrawlJob.id)
+            .where(CrawlJob.status == "completed", CrawlJob.job_type != "retry")
+            .order_by(CrawlJob.finished_at.desc(), CrawlJob.id.desc())
+            .limit(1)
+        )
+        if last_sync_id is not None:
+            preserve_ids.add(last_sync_id)
+        last_batch_id = db.scalar(
+            select(CrawlJob.id)
+            .where(CrawlJob.job_type == "batch")
+            .order_by(CrawlJob.id.desc())
+            .limit(1)
+        )
+        if last_batch_id is not None:
+            preserve_ids.add(last_batch_id)
+
+        conditions = [
+            CrawlJob.status.in_(("completed", "failed", "stopped")),
+            func.coalesce(CrawlJob.finished_at, CrawlJob.created_at) < cutoff,
+        ]
+        if preserve_ids:
+            conditions.append(CrawlJob.id.not_in(preserve_ids))
+        deleted = db.execute(delete(CrawlJob).where(*conditions)).rowcount or 0
+    if deleted > 0:
+        get_logger("g2b.worker", "worker.log").info(
+            "Pruned %d old crawl jobs (retention_days=%d)", deleted, retention_days
+        )
+    return deleted
 
 
 def claim_job():
@@ -119,6 +160,7 @@ def main():
     if get_settings().ENABLE_SCHEDULER:
         scheduler.add_job(enqueue, "cron", hour="9,12,15,18,21", minute=0, args=["scheduled"])
         scheduler.add_job(enqueue, "cron", minute=30, args=["retry"])
+        scheduler.add_job(prune_old_jobs, "cron", hour=4, minute=15)
     reap_stale_jobs()
     heartbeat()
     scheduler.start()

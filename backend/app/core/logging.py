@@ -16,7 +16,7 @@ def get_logger(name, filename):
             directory.mkdir(parents=True, exist_ok=True)
             handlers = [
                 RotatingFileHandler(
-                    directory / filename, maxBytes=10 * 1024**2, backupCount=5, encoding="utf-8"
+                    directory / filename, maxBytes=2 * 1024**2, backupCount=3, encoding="utf-8"
                 ),
                 logging.StreamHandler(sys.stdout),
             ]

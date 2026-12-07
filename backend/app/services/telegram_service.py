@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from html import escape
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from sqlalchemy import select
@@ -54,6 +54,22 @@ def _amount(value):
     return text
 
 
+def _app_bid_url(app_url, bid_ntce_no):
+    base = _safe_url(app_url) or "https://g2b.ttacom.net"
+    if not bid_ntce_no:
+        return base
+    parsed = urlsplit(base)
+    params = [
+        (key, val)
+        for key, val in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "bid"
+    ]
+    params.append(("bid", bid_ntce_no))
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path or "/", urlencode(params), parsed.fragment)
+    )
+
+
 def format_bid_notification(bid, *, matched_keywords=None, index=None,
                             app_url="https://g2b.ttacom.net"):
     def field(key):
@@ -100,7 +116,7 @@ def format_bid_notification(bid, *, matched_keywords=None, index=None,
         lines.append(f"• 매칭: {e(', '.join(keywords))}")
     links = []
     for url, label in ((_safe_url(bid.get("bid_ntce_url")), "입찰 공고 보기"),
-                       (_safe_url(app_url) or "https://g2b.ttacom.net", "G2B 모니터에서 보기")):
+                       (_app_bid_url(app_url, field("bid_ntce_no")), "G2B 모니터에서 보기")):
         if url:
             links.append(f'<a href="{e(url)}">{label}</a>')
     if links:
@@ -246,13 +262,33 @@ def send_notifications_to_users(db, bids):
                 messages.append(format_bid_notification(
                     bid, matched_keywords=matched, index=len(messages) + 1
                 ))
+            if not messages:
+                continue
             chunks = _notification_chunks(messages, group.group_name)
+            delivered_chats = 0
+            delivered_chunks = 0
             for chat_id in chat_ids:
+                chat_ok = True
                 for chunk in chunks:
-                    _send(client, endpoint, recipient.user_id, chat_id, chunk, logger)
+                    if _send(client, endpoint, recipient.user_id, chat_id, chunk, logger):
+                        delivered_chunks += 1
+                    else:
+                        chat_ok = False
+                if chat_ok:
+                    delivered_chats += 1
+            if delivered_chunks > 0:
+                logger.info(
+                    "Telegram delivered to user %d (group=%s, bids=%d, chats=%d/%d, chunks=%d)",
+                    recipient.user_id,
+                    group.group_name,
+                    len(messages),
+                    delivered_chats,
+                    len(chat_ids),
+                    delivered_chunks,
+                )
 
 
-def _send(client, endpoint, user_id, chat_id, message, logger):
+def _send(client, endpoint, user_id, chat_id, message, logger) -> bool:
     token = _SENDING.set(True)
     try:
         response = client.post(
@@ -265,6 +301,7 @@ def _send(client, endpoint, user_id, chat_id, message, logger):
             },
         )
         response.raise_for_status()
+        return True
     except httpx.HTTPError as exc:
         detail = (
             f"{type(exc).__name__} status={exc.response.status_code}"
@@ -272,5 +309,6 @@ def _send(client, endpoint, user_id, chat_id, message, logger):
             else type(exc).__name__
         )
         logger.warning("Telegram delivery failed for user %d (%s)", user_id, detail)
+        return False
     finally:
         _SENDING.reset(token)

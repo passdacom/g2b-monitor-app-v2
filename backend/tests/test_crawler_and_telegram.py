@@ -445,12 +445,12 @@ def test_telegram_detailed_notification_escapes_and_formats_won():
     links.feed(message)
     assert len(links.hrefs) == 2
     assert "https://example.com/notice?a=1&b=2" in links.hrefs
-    assert any(url.startswith("https://g2b.ttacom.net") for url in links.hrefs)
+    assert "https://g2b.ttacom.net/?bid=TEST%3C%26001" in links.hrefs
     custom = telegram_service.format_bid_notification(
         bid, app_url="https://app.example.test/?a=1&b=2"
     )
     assert "https://app.example.test/" in custom
-    assert "a=1&amp;b=2" in custom
+    assert "a=1&amp;b=2&amp;bid=TEST%3C%26001" in custom
     assert "<특약>" not in message and "<기관>" not in message
 
 
@@ -460,7 +460,8 @@ def test_telegram_single_agency_and_invalid_url(notice):
         {"dmnd_instt_nm": "수요처", "ntce_instt_nm": notice, "bid_ntce_url": "https:///"}
     )
     assert "• 기관: 수요처\n" in message and "(공고:" not in message
-    assert "입찰 공고 보기" not in message and "G2B 모니터에서 보기" in message
+    assert "입찰 공고 보기" not in message and 'href="https://g2b.ttacom.net"' in message
+    assert "?bid=" not in message
 
 
 def test_telegram_multichat_chunks_reused_after_forbidden(db, monkeypatch, caplog):
@@ -637,3 +638,125 @@ def test_batch_stop_heartbeat_boundary(client, db, monkeypatch, seconds_ago, sta
     result = client.post("/api/admin/batch/stop").json()
     assert result["status"] == status and result["cancelRequested"]
     assert (result["finishedAt"] is None) == (status == "running")
+
+
+def test_telegram_delivery_summary_logging(db, monkeypatch, caplog):
+    import json
+    import logging
+
+    admin = db.scalar(select(User).filter_by(username="admin"))
+    group = KeywordGroup(user_id=admin.id, group_name="알림테스트", is_active=True)
+    db.add(group)
+    db.flush()
+    db.add_all(
+        [
+            FilterKeyword(
+                user_id=admin.id, group_id=group.id, keyword="보험", keyword_type="include"
+            ),
+            UserSettings(
+                user_id=admin.id,
+                telegram_enabled=True,
+                telegram_chat_id="111, 222, -100333",
+                telegram_group_id=group.id,
+            ),
+        ]
+    )
+    db.commit()
+
+    fail_all = False
+
+    def handle(request):
+        payload = json.loads(request.content)
+        status = 403 if (fail_all or payload["chat_id"] == "111") else 200
+        return httpx.Response(status, json={"ok": status == 200}, request=request)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(get_settings(), "TELEGRAM_DRY_RUN", False)
+    monkeypatch.setattr(get_settings(), "TELEGRAM_BOT_TOKEN", "secret-bot-token")
+    monkeypatch.setattr(
+        httpx, "Client", lambda *a, **kw: real_client(transport=httpx.MockTransport(handle))
+    )
+
+    matching_bid = [{"bid_ntce_no": "B1", "bid_ntce_nm": "화재보험 공고"}]
+    with caplog.at_level(logging.INFO, logger="g2b.crawl"):
+        telegram_service.send_notifications_to_users(db, matching_bid)
+        assert (
+            f"Telegram delivered to user {admin.id} (group=알림테스트, bids=1, chats=2/3, chunks=2)"
+            in caplog.text
+        )
+        assert "HTTPStatusError status=403" in caplog.text
+        assert "secret-bot-token" not in caplog.text
+        for chat_id in ("111", "222", "-100333"):
+            assert chat_id not in caplog.text
+
+        caplog.clear()
+        telegram_service.send_notifications_to_users(
+            db, [{"bid_ntce_no": "B2", "bid_ntce_nm": "청소 용역 공고"}]
+        )
+        assert "Telegram delivered" not in caplog.text
+
+        fail_all = True
+        caplog.clear()
+        telegram_service.send_notifications_to_users(db, matching_bid)
+        assert "Telegram delivered" not in caplog.text
+        assert "HTTPStatusError status=403" in caplog.text
+
+
+def test_worker_prune_old_jobs_preserves_recent_active_and_pointers(db, caplog):
+    import logging
+
+    from app.db.base import utcnow
+
+    now = utcnow()
+    old = now - timedelta(days=45)
+    older = now - timedelta(days=60)
+    fresh = now - timedelta(days=5)
+
+    old_retry = CrawlJob(job_type="retry", status="completed", created_at=older, finished_at=older)
+    old_failed = CrawlJob(job_type="manual", status="failed", created_at=older, finished_at=older)
+    old_stopped = CrawlJob(
+        job_type="historical", status="stopped", created_at=older, finished_at=older
+    )
+    old_scheduled_early = CrawlJob(
+        job_type="scheduled", status="completed", created_at=older, finished_at=older
+    )
+    old_scheduled_latest = CrawlJob(
+        job_type="scheduled", status="completed", created_at=old, finished_at=old
+    )
+    old_batch_latest = CrawlJob(
+        job_type="batch", status="completed", created_at=older, finished_at=older
+    )
+    old_running = CrawlJob(job_type="manual", status="running", created_at=older)
+    old_queued = CrawlJob(job_type="retry", status="queued", created_at=older)
+    recent_1 = CrawlJob(job_type="retry", status="completed", created_at=fresh, finished_at=fresh)
+    recent_2 = CrawlJob(job_type="retry", status="completed", created_at=now, finished_at=now)
+    db.add_all(
+        [
+            old_retry,
+            old_failed,
+            old_stopped,
+            old_scheduled_early,
+            old_scheduled_latest,
+            old_batch_latest,
+            old_running,
+            old_queued,
+            recent_1,
+            recent_2,
+        ]
+    )
+    db.commit()
+
+    with caplog.at_level(logging.INFO, logger="g2b.worker"):
+        deleted = worker.prune_old_jobs(retention_days=30, keep_recent=2)
+
+    assert deleted == 4
+    assert "Pruned 4 old crawl jobs (retention_days=30)" in caplog.text
+    remaining = set(db.scalars(select(CrawlJob.id)))
+    assert remaining == {
+        old_scheduled_latest.id,
+        old_batch_latest.id,
+        old_running.id,
+        old_queued.id,
+        recent_1.id,
+        recent_2.id,
+    }

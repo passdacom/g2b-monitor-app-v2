@@ -23,6 +23,21 @@ import { useAction } from './components/common/ToastContainer'
 import { QueryState, EmptyState } from './components/common/EmptyState'
 import { Overlay } from './components/common/Overlay'
 
+function readBidParam() {
+  const value = new URLSearchParams(window.location.search).get('bid')?.trim()
+  return value || null
+}
+
+function writeBidParam(id: string | null) {
+  const url = new URL(window.location.href)
+  if (id) url.searchParams.set('bid', id)
+  else url.searchParams.delete('bid')
+  const next = url.pathname + url.search + url.hash
+  if (next !== window.location.pathname + window.location.search + window.location.hash) {
+    window.history.replaceState(null, '', next)
+  }
+}
+
 function Workspace({
   user,
   setSession,
@@ -36,9 +51,18 @@ function Workspace({
     [f, setF] = useState(() => defaults()),
     [page, setPage] = useState(1)
   const [modal, show] = useState<'login' | 'settings' | 'keywords' | null>(null),
-    [no, open] = useState<string | null>(null),
+    [no, setNo] = useState<string | null>(() => readBidParam()),
     [similar, setSimilar] = useState(false),
     [award, setAward] = useState<Award | null>(null)
+  function open(id: string | null) {
+    setNo(id)
+    writeBidParam(id)
+  }
+  useEffect(() => {
+    const syncBid = () => setNo(readBidParam())
+    window.addEventListener('popstate', syncBid)
+    return () => window.removeEventListener('popstate', syncBid)
+  }, [])
   const a = useAction(),
     { setTheme } = useTheme(),
     prefs = useSettings(user),

@@ -254,3 +254,17 @@ it('keeps applied filters when the compact filter controls are collapsed', async
   fireEvent.click(toggle)
   expect(division).toHaveAttribute('aria-pressed', 'true')
 })
+
+it('opens the bid detail drawer directly from the ?bid= query parameter and clears it on close', async () => {
+  window.history.replaceState(null, '', '/?bid=R26BK001')
+  try {
+    start(null)
+    const detail = await screen.findByRole('dialog', { name: '공고 상세' })
+    expect(await within(detail).findByRole('heading', { name: '공공기관 시설보험 가입' })).toBeVisible()
+    fireEvent.click(within(detail).getByRole('button', { name: '공고 상세 닫기' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '공고 상세' })).toBeNull())
+    expect(window.location.search).toBe('')
+  } finally {
+    window.history.replaceState(null, '', '/')
+  }
+})
